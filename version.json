@@ -1,7 +1,13 @@
 {
-  "version": "v7.1.0-ELITE",
+  "version": "v7.2.0-ELITE",
   "downloadUrl": "https://raw.githubusercontent.com/gsvrnd2025-alt/vvarma-rfid/master/esp32_v3.bin",
   "versions": [
+    {
+      "version": "v7.2.0-ELITE",
+      "downloadUrl": "https://raw.githubusercontent.com/gsvrnd2025-alt/vvarma-rfid/master/esp32_v3.bin",
+      "releaseDate": "2026-12-01",
+      "notes": "Strict RDM6300 STX+ETX+XOR checksum anti-noise filter, 2-phase Google Apps Script HTTPS (fixes -11/DB Error false failures), sequential scan stability, CHECKOUT SUCCESSFUL & Already Checked Out (Try Next Time) LCD flows, smooth boot/result scrolling"
+    },
     {
       "version": "v7.1.0-ELITE",
       "downloadUrl": "https://raw.githubusercontent.com/gsvrnd2025-alt/vvarma-rfid/master/esp32_v3.bin",

@@ -33,6 +33,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPUpdate.h>
 #include <Wire.h>
+#include <driver/gpio.h>
 #include <esp_task_wdt.h>
 #include <time.h>
 
@@ -44,7 +45,7 @@
 #endif
 
 // ==================== CONFIGURATION ====================
-#define FIRMWARE_VERSION "v7.1.0-ELITE"
+#define FIRMWARE_VERSION "v7.2.0-ELITE"
 #define DEVICE_NAME "vvarma-rfid"
 #define AP_SSID "VARMA RFID SYSTEM"
 #define AP_PASS "GSVRF001"
@@ -160,8 +161,8 @@ String otaTargetVerVal = "";
 TaskHandle_t otaTaskHandle = NULL;
 
 // RFID Debounce & Scan Lock
-const unsigned long RFID_DEBOUNCE_MS = 3000; // Ignore same card for 3s
-const unsigned long SCAN_COOLDOWN_MS = 1500; // Min time between ANY scans
+const unsigned long RFID_DEBOUNCE_MS = 3500; // Ignore same card for 3.5s
+const unsigned long SCAN_COOLDOWN_MS = 1800; // Min time between ANY scans
 unsigned long lastSuccessfulScanTime = 0;
 String lastScannedCard = "";
 unsigned long lastScannedCardTime = 0;
@@ -171,9 +172,11 @@ unsigned long lastLcdUpdate = 0;
 unsigned long lastScrollTime = 0;
 int scrollPosition = 0;
 
-// RFID Buffer
-char rfidBuffer[15];
+// RFID Buffer (12 hex bytes: 10 data + 2 XOR checksum + NUL)
+char rfidBuffer[16];
 int rfidIndex = 0;
+unsigned long rfidPacketStartMs = 0;
+unsigned long rfidLastByteMs = 0;
 
 // Web Log Infrastructure
 String webSerialLog = "";
@@ -243,6 +246,17 @@ const unsigned long HEARTBEAT_OK =
 const unsigned long HEARTBEAT_ERROR = 5000; // 5 sec recovery ping (Spec §11)
 SemaphoreHandle_t lcdMutex;  // ⭐️ THREAD SAFETY: Mutex for LCD access
 SemaphoreHandle_t syncMutex; // ⭐️ Priority lock for background sync
+SemaphoreHandle_t cloudHttpMutex; // ⭐️ Serialize WiFiClientSecure TLS requests
+
+bool acquireCloudHttpLock(TickType_t waitTicks) {
+  if (!cloudHttpMutex) return true;
+  return xSemaphoreTake(cloudHttpMutex, waitTicks) == pdTRUE;
+}
+void releaseCloudHttpLock() {
+  if (cloudHttpMutex) xSemaphoreGive(cloudHttpMutex);
+}
+void flushRfidSerial();
+bool verifyRdm6300Checksum(const char *pkt12);
 
 void lcdLock() {
   if (lcdMutex)
@@ -311,6 +325,7 @@ void triggerResultLed(bool success);
 String formatCardNumber(String hexUid);
 void processCard(String uid);
 void processCardTask(void *parameter);
+String executeGasGet(const String &url, int &outCode, bool idempotent = true);
 void handleBlockingResultDisplay();
 void handleBlockingVrfDisplay();
 void scrollRow2Blocking(String header, String text, unsigned long durationMs);
@@ -362,6 +377,7 @@ void setup() {
   Serial.begin(115200);
   rfidSerial.begin(9600, SERIAL_8N1, 16, -1); // Force Pin 16 for RX
   rfidSerial.setRxBufferSize(256);
+  gpio_pullup_en((gpio_num_t)RFID_RX_PIN); // Prevent floating-pin air/EMI phantom reads
 
   pinMode(BTN_STATS, INPUT_PULLUP);
   pinMode(BTN_MODE, INPUT_PULLUP);
@@ -374,6 +390,7 @@ void setup() {
   // ⭐️ Initialize Mutex  // Threads & Locks
   lcdMutex = xSemaphoreCreateMutex();
   syncMutex = xSemaphoreCreateMutex();
+  cloudHttpMutex = xSemaphoreCreateMutex();
 
   // Create Background Sync Task on Core 0 (Priority 1)
   xTaskCreatePinnedToCore(backgroundSyncTask, "SyncTask", 8192, NULL, 1, NULL,
@@ -412,20 +429,17 @@ void setup() {
 
   // Initialize Network mode to get MAC ID
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.setAutoReconnect(true);
   delay(100);
   myMac = WiFi.macAddress();
   myMac.toUpperCase();
   webLog("System Booting: MAC ID is " + myMac);
 
-  // 1. INTRO SCREEN (5 seconds)
-  lcdLock();
-  lcd.clear();
-  lcd.setCursor(0, 0);
-  lcd.print("  V-VARMA RFID  ");
-  lcd.setCursor(0, 1);
-  lcd.print("Attndnce Sys V3 ");
-  lcdUnlock();
-  delay(5000);
+  // 1. INTRO SCREEN (Smooth Initial Scroll)
+  scrollRow2Blocking("  V-VARMA RFID  ",
+                     String("Attendance Sys ") + FIRMWARE_VERSION + " - GSV",
+                     4500);
 
   // 2. CONFIGURATION VALIDATION (3 seconds)
   lcd.clear();
@@ -483,6 +497,8 @@ void setup() {
 
     if (connected) {
       WiFi.mode(WIFI_STA); // Turn off softAP, keep only STA
+      WiFi.setSleep(false);
+      WiFi.setAutoReconnect(true);
       hasInternet = true;
       localIpStr = WiFi.localIP().toString();
 
@@ -633,13 +649,14 @@ void loop() {
   }
 
   // ⭐️ SAFETY: Stuck-state watchdog
-  // If scanLocked is true for > 25s, force unlock
+  // Allow full cloud fetch (up to 25s) + LCD result display (~18-22s) before force unlock
   static unsigned long stuckCheckTime = 0;
   if (scanLocked) {
     if (stuckCheckTime == 0) {
       stuckCheckTime = millis();
-    } else if (millis() - stuckCheckTime > 25000) {
+    } else if (millis() - stuckCheckTime > 60000) {
       webLog("SAFETY: Force-unlocking stuck scan lock!");
+      flushRfidSerial();
       scanLocked = false;
       cardProcessing = false;
       uiState = UI_HOME;
@@ -701,6 +718,8 @@ void backgroundSyncTask(void *pvParameters) {
       if (lastWiFiStatus != WL_CONNECTED) {
         webLog("WiFi: Reconnected! Re-starting mDNS.");
         WiFi.mode(WIFI_STA); // Turn off softAP, keep only STA
+        WiFi.setSleep(false);
+        WiFi.setAutoReconnect(true);
         localIpStr = WiFi.localIP().toString();
         WiFi.setHostname(DEVICE_NAME);
         vTaskDelay(pdMS_TO_TICKS(500)); // Let stack stabilize
@@ -809,18 +828,6 @@ void feedWatchdog() {
   // Our stuck-state watchdog in loop() handles lockup detection.
   // Just yield to prevent soft WDT triggers.
   yield();
-}
-
-void sendOnlineStatus() {
-  if (scriptId == "")
-    return;
-  HTTPClient http;
-  String url = "https://script.google.com/macros/s/" + scriptId +
-               "/exec?action=online&mac=" + myMac;
-  http.begin(url);
-  http.GET();
-  http.end();
-  webLog("System: Executed 30 min online status ping");
 }
 
 // ==================== LCD FUNCTIONS ====================
@@ -937,8 +944,21 @@ void scrollRow2(String text) {
     return;
   }
 
-  // Scrolling for long text
-  if (millis() - lastScroll > 300) {
+  // Scrolling for long text (hold index 0 briefly so start is always readable)
+  static unsigned long holdZeroUntil = 0;
+  if (index == 0 && lastScroll == 0) {
+    holdZeroUntil = millis() + 650;
+  }
+  if (index == 0 && millis() < holdZeroUntil) {
+    String view = text.substring(0, 16);
+    lcdLock();
+    lcd.setCursor(0, 1);
+    lcd.print(view);
+    lcdUnlock();
+    lastScroll = millis();
+    return;
+  }
+  if (millis() - lastScroll > 280) {
     lastScroll = millis();
 
     String padded = text + "    ";
@@ -954,8 +974,10 @@ void scrollRow2(String text) {
     lcdUnlock();
 
     index++;
-    if (index > maxIndex)
+    if (index > maxIndex) {
       index = 0;
+      holdZeroUntil = millis() + 650;
+    }
   }
 }
 
@@ -1102,10 +1124,9 @@ void updateUIEngine() {
     break;
 
   case UI_RESULT: {
-    String displayMsg = "";
     unsigned long elapsed = millis() - resultTimer;
 
-    // ── INVENTORY MODE: do not cycle student info, just hold success/fail screen ──
+    // ── INVENTORY MODE: hold success/fail screen ──
     if (currentMode == MODE_INV) {
       if (lastResponseSuccess) {
         lcdLock();
@@ -1130,145 +1151,10 @@ void updateUIEngine() {
         uiState = UI_HOME;
         resultStep = RES_NONE;
       }
-      break;
-    }
-
-    // ── VRF MODE: separate short flow ──
-    if (currentMode == MODE_VERIFY) {
-      if (resultStep == RES_DENIED_LABEL || resultStep == RES_DENIED_1 || resultStep == RES_DENIED_2 || resultStep == RES_DENIED_3) {
-        if (resultStep == RES_DENIED_1) {
-          displayMsg = lastUserName;
-          if (elapsed > 2000) { resultStep = RES_DENIED_2; resultTimer = millis(); }
-        } else if (resultStep == RES_DENIED_2) {
-          displayMsg = lastDetailedStatus;
-          if (elapsed > 2000) {
-            if (lastDetailedStatus == "Card Available") { resultStep = RES_DENIED_3; resultTimer = millis(); }
-            else { uiState = UI_HOME; resultStep = RES_NONE; }
-          }
-        } else if (resultStep == RES_DENIED_3) {
-          displayMsg = lastStatusMsg;
-          if (elapsed > 2000) { uiState = UI_HOME; resultStep = RES_NONE; }
-        }
-      } else {
-        if (resultStep == RES_NAME) {
-          displayMsg = currentName;
-          if (elapsed > 2000) { resultStep = RES_REG; resultTimer = millis(); }
-        } else if (resultStep == RES_REG) {
-          displayMsg = currentRegId;
-          if (elapsed > 2000) { resultStep = RES_COLLEGE; resultTimer = millis(); }
-        } else if (resultStep == RES_COLLEGE) {
-          displayMsg = currentCollege;
-          if (elapsed > 3000) { resultStep = RES_BATCH; resultTimer = millis(); }
-        } else if (resultStep == RES_BATCH) {
-          displayMsg = "Batch: " + currentBatch;
-          if (elapsed > 2000) { resultStep = RES_SLOT; resultTimer = millis(); }
-        } else if (resultStep == RES_SLOT) {
-          displayMsg = "Start: " + currentSlotTiming;
-          if (elapsed > 2000) { uiState = UI_HOME; resultStep = RES_NONE; }
-        }
-      }
-
-    // ── STANDARD ATTENDANCE MODE ──
     } else {
-
-      // ── DENIED path with NO student info (unregistered card, system error) ──
-      if (resultStep == RES_DENIED_LABEL) {
-        // ⭐️ Step 0: Show "DENIED" keyword first (2s)
-        displayMsg = ">> DENIED <<";
-        if (elapsed > 2000) {
-          resultStep = RES_DENIED_1;
-          resultTimer = millis();
-        }
-
-      } else if (resultStep == RES_DENIED_1) {
-        // Step 1: Show status/reason message (3s for reason)
-        displayMsg = lastStatusMsg.length() > 0 ? lastStatusMsg : "Access Denied";
-        if (elapsed > 3000) {
-          resultStep = RES_DENIED_2;
-          resultTimer = millis();
-        }
-
-      } else if (resultStep == RES_DENIED_2) {
-        // Step 2: Show detailed message (2s)
-        displayMsg = lastDetailedStatus.length() > 0 ? lastDetailedStatus : "Card Not Found";
-        if (elapsed > 2000) {
-          uiState = UI_HOME;
-          resultStep = RES_NONE;
-        }
-
-      // ── SUCCESS or DENIED-with-student-info: Full sequence ──
-      // ⭐️ FULL SEQUENCE:
-      // DENIED/SUCCESS label (2s) → Reason (3s) → Name (3s) → RegID (2s) 
-      // → College (2s) → Batch (2s) → Slot Time (2s) → Scan Time (2s) → UI_HOME
-      } else if (resultStep == RES_STATUS_SUCCESS) {
-        // ⭐️ Show SUCCESS or DENIED keyword first in this path (2s)
-        displayMsg = lastResponseSuccess ? ">> SUCCESS <<" : ">> DENIED <<";
-        if (elapsed > 2000) {
-          resultStep = RES_STATUS_DETAIL; // Go to Reason next
-          resultTimer = millis();
-        }
-
-      } else if (resultStep == RES_STATUS_DETAIL) {
-        // ⭐️ Show the denial/success reason - same as dashboard (3s for reason)
-        String reason = lastResponseSuccess ? currentDetailStatus : lastStatusMsg;
-        displayMsg = reason.length() > 0 ? reason : (lastResponseSuccess ? "Marked Present" : "Access Denied");
-        if (elapsed > 3000) {
-          resultStep = RES_NAME; // Go to Student Name next
-          resultTimer = millis();
-        }
-
-      } else if (resultStep == RES_NAME) {
-        // Show student name (2s for name)
-        displayMsg = currentName;
-        if (elapsed > 2000) {
-          resultStep = RES_REG;
-          resultTimer = millis();
-        }
-
-      } else if (resultStep == RES_REG) {
-        // Show Registration ID (2s)
-        displayMsg = currentRegId;
-        if (elapsed > 2000) {
-          resultStep = RES_COLLEGE;
-          resultTimer = millis();
-        }
-
-      } else if (resultStep == RES_COLLEGE) {
-        // Show College (2s)
-        displayMsg = currentCollege;
-        if (elapsed > 2000) {
-          resultStep = RES_BATCH;
-          resultTimer = millis();
-        }
-
-      } else if (resultStep == RES_BATCH) {
-        // Show Batch (2s)
-        displayMsg = "Batch: " + currentBatch;
-        if (elapsed > 2000) {
-          resultStep = RES_SLOT;
-          resultTimer = millis();
-        }
-
-      } else if (resultStep == RES_SLOT) {
-        // Show Slot (2s)
-        displayMsg = "Slot: " + currentSlotTiming;
-        if (elapsed > 2000) {
-          resultStep = RES_PUNCH_TIME;
-          resultTimer = millis();
-        }
-
-      } else if (resultStep == RES_PUNCH_TIME) {
-        // Show Punch Time (2s)
-        String scanTime = currentPunchTime.length() > 0 ? currentPunchTime : getRTC();
-        displayMsg = "Time: " + scanTime;
-        if (elapsed > 2000) {
-          uiState = UI_HOME;
-          resultStep = RES_NONE;
-        }
-      }
+      uiState = UI_HOME;
+      resultStep = RES_NONE;
     }
-
-    scrollRow2(displayMsg);
     break;
   }
 
@@ -1304,15 +1190,44 @@ void showBootError(String errorMsg) {
   startAPMode();
 }
 
-bool isValidHex(String s) {
-  if (s.length() < 10)
-    return false;
-  for (int i = 0; i < s.length(); i++) {
-    char c = toupper(s[i]);
-    if (!((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')))
-      return false;
+bool isValidHexChar(char c) {
+  c = toupper((unsigned char)c);
+  return ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'));
+}
+
+byte hexNibble(char c) {
+  c = toupper((unsigned char)c);
+  if (c >= '0' && c <= '9') return (byte)(c - '0');
+  if (c >= 'A' && c <= 'F') return (byte)(c - 'A' + 10);
+  return 0;
+}
+
+byte hexPairToByte(char hi, char lo) {
+  return (byte)((hexNibble(hi) << 4) | hexNibble(lo));
+}
+
+// RDM6300 packet = 10 ASCII hex data chars (5 bytes) + 2 ASCII hex XOR checksum chars (1 byte)
+bool verifyRdm6300Checksum(const char *pkt12) {
+  if (!pkt12 || strlen(pkt12) != 12) return false;
+  for (int i = 0; i < 12; i++) {
+    if (!isValidHexChar(pkt12[i])) return false;
   }
-  return true;
+  byte calcXor = 0;
+  for (int i = 0; i < 5; i++) {
+    calcXor ^= hexPairToByte(pkt12[i * 2], pkt12[i * 2 + 1]);
+  }
+  byte expectedXor = hexPairToByte(pkt12[10], pkt12[11]);
+  return (calcXor == expectedXor);
+}
+
+void flushRfidSerial() {
+  while (rfidSerial.available()) {
+    rfidSerial.read();
+  }
+  rfidIndex = 0;
+  rfidPacketStartMs = 0;
+  rfidLastByteMs = 0;
+  memset(rfidBuffer, 0, sizeof(rfidBuffer));
 }
 
 String formatCardNumber(String hexUid) {
@@ -1328,96 +1243,131 @@ String formatCardNumber(String hexUid) {
 // ==================== RFID HANDLING ====================
 void handleRFID() {
   if (otaRunning) {
-    while (rfidSerial.available())
-      rfidSerial.read(); // drain
+    flushRfidSerial();
     return;
   }
   unsigned long now = millis();
 
-  // ── DRAIN BUFFER when locked (always read to prevent overflow) ──
+  // ── DRAIN BUFFER when locked (validate checksum even on busy beep to ignore EMI noise) ──
   if (scanLocked || cardProcessing) {
     static unsigned long lastBusyBeep = 0;
     bool cardDetectedWhileBusy = false;
     while (rfidSerial.available()) {
       byte b = rfidSerial.read();
-      if (b == 0x03 && rfidIndex >= 12)
-        cardDetectedWhileBusy = true;
-      if (b == 0x02)
+      if (b == 0x02) {
         rfidIndex = 0;
+        memset(rfidBuffer, 0, sizeof(rfidBuffer));
+      } else if (b == 0x03) {
+        if (rfidIndex == 12) {
+          rfidBuffer[12] = '\0';
+          if (verifyRdm6300Checksum(rfidBuffer)) {
+            cardDetectedWhileBusy = true;
+          }
+        }
+        rfidIndex = 0;
+        memset(rfidBuffer, 0, sizeof(rfidBuffer));
+      } else if (rfidIndex < 12 && isValidHexChar((char)b)) {
+        rfidBuffer[rfidIndex++] = toupper((unsigned char)b);
+      } else {
+        rfidIndex = 0;
+        memset(rfidBuffer, 0, sizeof(rfidBuffer));
+      }
     }
     if (cardDetectedWhileBusy && (now - lastBusyBeep > 2000)) {
       beep(300, 100);
-      webLog("RFID: Scan locked - rejected");
+      webLog("RFID: Scan locked - busy");
       lastBusyBeep = now;
     }
     return;
   }
 
-  // ── STATE GATE: Only allow scanning when system is booted and NO DB ERROR ──
+  // ── STATE GATE: Only allow scanning when system is ready ──
   if (currentState < SYSTEM_READY || currentSyncStatus != SYNC_OK) {
-    while (rfidSerial.available())
-      rfidSerial.read(); // drain
+    flushRfidSerial();
     return;
   }
 
   // ── COOLDOWN: Minimum gap between any two scans ──
   if (now - lastSuccessfulScanTime < SCAN_COOLDOWN_MS) {
-    while (rfidSerial.available())
-      rfidSerial.read(); // drain
+    flushRfidSerial();
     return;
+  }
+
+  // Clear stale incomplete partial packet on timeout (real 14-byte RDM6300 frame takes ~15ms)
+  if (rfidIndex > 0 && ((now - rfidLastByteMs > 80) || (now - rfidPacketStartMs > 150))) {
+    rfidIndex = 0;
+    rfidPacketStartMs = 0;
+    memset(rfidBuffer, 0, sizeof(rfidBuffer));
   }
 
   while (rfidSerial.available()) {
     byte b = rfidSerial.read();
-    Serial.printf("RFID Byte: 0x%02X (%c)\n", b, isPrintable(b) ? (char)b : '.');
+    now = millis();
 
     if (b == 0x02) {
-      Serial.println("RFID: STX received");
+      // STX Start Bit/Byte: Clear cache and start clean frame capture
       rfidIndex = 0;
+      rfidPacketStartMs = now;
+      rfidLastByteMs = now;
       memset(rfidBuffer, 0, sizeof(rfidBuffer));
     } else if (b == 0x03) {
-      if (rfidIndex >= 12) {
-        rfidBuffer[rfidIndex] = '\0';
-        String rawUid = String(rfidBuffer);
-
-        if (isValidHex(rawUid)) {
+      // ETX End Bit/Byte: Validate exact 12-char length, frame window, & XOR checksum
+      unsigned long frameDur = (rfidPacketStartMs > 0) ? (now - rfidPacketStartMs) : 9999;
+      if (rfidIndex == 12 && frameDur <= 160) {
+        rfidBuffer[12] = '\0';
+        if (verifyRdm6300Checksum(rfidBuffer)) {
+          String rawUid = String(rfidBuffer);
           String hexId = rawUid.substring(0, 10);
           String cardNum = formatCardNumber(hexId);
 
-          if (cardNum != "0000000000") {
-            // ── DEBOUNCE: Same card within window → ignore ──
-            if (cardNum == lastScannedCard &&
-                (now - lastScannedCardTime < RFID_DEBOUNCE_MS)) {
-              // Same card still on reader - silently ignore
-              rfidIndex = 0;
-              continue;
+          // Reject null or saturated noise patterns (all-0 / all-F)
+          if (cardNum != "0000000000" && cardNum != "0016777215" && hexId != "0000000000" && hexId != "FFFFFFFFFF") {
+            if (cardNum == lastScannedCard && (now - lastScannedCardTime < RFID_DEBOUNCE_MS)) {
+              flushRfidSerial();
+              return;
             }
 
-            Serial.println("RDM6300 Valid: " + cardNum);
+            Serial.println("RDM6300 Verified: " + cardNum);
             lastScannedCard = cardNum;
             lastScannedCardTime = now;
 
-            // ⭐️ LOCK immediately before any processing
+            // Clear trailing buffered bursts & lock immediately
+            flushRfidSerial();
             scanLocked = true;
             cardProcessing = true;
 
-            // ⭐️ INSTANT FEEDBACK
             beep(1500, 150);
             uiState = UI_CARD;
             uiTimer = millis();
             currentCardNum = cardNum;
 
             processCard(cardNum);
+            return;
           } else {
-            webLog("RDM6300: Ignored null card read (noise).");
+            webLog("RDM6300: Ignored null/saturated noise.");
           }
         } else {
-          webLog("RDM6300: Invalid hex packet ignored.");
+          static unsigned long lastNoiseLog = 0;
+          if (now - lastNoiseLog > 3000) {
+            webLog("RDM6300: EMI noise packet blocked (checksum fail).");
+            lastNoiseLog = now;
+          }
         }
       }
       rfidIndex = 0;
-    } else if (rfidIndex < 14 && isPrintable(b)) {
-      rfidBuffer[rfidIndex++] = (char)b;
+      rfidPacketStartMs = 0;
+      memset(rfidBuffer, 0, sizeof(rfidBuffer));
+    } else {
+      // Inside packet: strictly accept 12 ASCII hex digits after STX; reject garbage immediately
+      if (rfidPacketStartMs > 0 && rfidIndex < 12 && isValidHexChar((char)b)) {
+        rfidBuffer[rfidIndex++] = toupper((unsigned char)b);
+        rfidLastByteMs = now;
+      } else {
+        // Noise or missing STX -> flush invalid state
+        rfidIndex = 0;
+        rfidPacketStartMs = 0;
+        memset(rfidBuffer, 0, sizeof(rfidBuffer));
+      }
     }
   }
 }
@@ -1457,6 +1407,121 @@ void processCard(String uid) {
   xTaskCreate(processCardTask, "rfid_task", 16384, (void *)uidPtr, 3, NULL);
 }
 
+// ==================== TWO-PHASE HTTPS HELPER (APPS SCRIPT SAFE) ====================
+String executeGasGet(const String &url, int &outCode, bool idempotent) {
+  outCode = -1;
+  if (!acquireCloudHttpLock(pdMS_TO_TICKS(20000))) {
+    outCode = -99;
+    webLog("Cloud: HTTP mutex busy");
+    return "";
+  }
+
+  String payload = "";
+  const int maxAttempts = idempotent ? 3 : 2;
+  const char *hdrKeys[] = {"Location"};
+
+  for (int attempt = 0; attempt < maxAttempts; attempt++) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.collectHeaders(hdrKeys, 1);
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+
+    unsigned long t0 = millis();
+    if (http.begin(client, url)) {
+      http.setTimeout(25000);
+      int code = http.GET();
+      unsigned long elapsed = millis() - t0;
+
+      if (code == 200) {
+        payload = http.getString();
+        outCode = 200;
+        http.end();
+        client.stop();
+        releaseCloudHttpLock();
+        return payload;
+      }
+
+      if (code == 302) {
+        // Apps Script already finished executing; follow echo URL safely (idempotent read-only)
+        String loc = http.header("Location");
+        http.end();
+        client.stop();
+
+        if (loc.length() > 8) {
+          if (loc.startsWith("/")) loc = "https://script.google.com" + loc;
+          for (int p2 = 0; p2 < 3; p2++) {
+            WiFiClientSecure p2Client;
+            p2Client.setInsecure();
+            HTTPClient p2Http;
+            p2Http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+            if (p2Http.begin(p2Client, loc)) {
+              p2Http.setTimeout(12000);
+              int c2 = p2Http.GET();
+              if (c2 == 200 || c2 == 302) {
+                payload = p2Http.getString();
+                outCode = 200;
+                p2Http.end();
+                p2Client.stop();
+                releaseCloudHttpLock();
+                return payload;
+              }
+              outCode = c2;
+              p2Http.end();
+              p2Client.stop();
+            }
+            vTaskDelay(pdMS_TO_TICKS(400));
+          }
+        } else {
+          outCode = 302;
+        }
+        releaseCloudHttpLock();
+        return "";
+      }
+
+      outCode = code;
+      http.end();
+      client.stop();
+      webLog("Cloud: Attempt " + String(attempt + 1) + " HTTP " + String(code) + " (" + String(elapsed) + "ms)");
+
+      // For state-mutating actions (checkin/checkout), NEVER retry if server already ran long enough to process
+      if (!idempotent && code == -11 && elapsed >= 6000) {
+        releaseCloudHttpLock();
+        return "";
+      }
+    } else {
+      client.stop();
+      outCode = -1;
+    }
+
+    if (attempt + 1 < maxAttempts) {
+      vTaskDelay(pdMS_TO_TICKS(700));
+    }
+  }
+
+  releaseCloudHttpLock();
+  return "";
+}
+
+void showModeErrorOutcome() {
+  if (currentMode == MODE_VERIFY) {
+    handleBlockingVrfDisplay();
+  } else if (currentMode == MODE_INV) {
+    lcdLock();
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("  >> DENIED <<  ");
+    lcdUnlock();
+    triggerResultLed(false);
+    beepDenied();
+    uiState = UI_RESULT;
+    resultStep = RES_DENIED_1;
+    resultTimer = millis();
+  } else {
+    handleBlockingResultDisplay();
+  }
+}
+
 void processCardTask(void *parameter) {
   String uid = *((String *)parameter);
   delete (String *)parameter;
@@ -1476,7 +1541,6 @@ void processCardTask(void *parameter) {
   // ════════════════════════════════════════════════════
 
   // ── P1: WiFi ──
-  // ── P1: WiFi ──
   if (WiFi.status() != WL_CONNECTED) {
     webLog("Process: P1 FAIL - WiFi disconnected.");
     lastUserName = "NO WIFI";
@@ -1484,23 +1548,7 @@ void processCardTask(void *parameter) {
     lastStatusMsg = "WiFi Disconnected";
     currentName = "NO WIFI";
     lastResponseSuccess = false;
-
-    if (currentMode == MODE_VERIFY) {
-      handleBlockingVrfDisplay();
-    } else if (currentMode == MODE_INV) {
-      lcdLock();
-      lcd.clear();
-      lcd.setCursor(0, 0);
-      lcd.print("  >> DENIED <<  ");
-      lcdUnlock();
-      triggerResultLed(false);
-      beepDenied();
-      uiState = UI_RESULT;
-      resultStep = RES_DENIED_1;
-      resultTimer = millis();
-    } else {
-      handleBlockingResultDisplay();
-    }
+    showModeErrorOutcome();
     goto WAIT_AND_UNLOCK;
   }
 
@@ -1515,23 +1563,7 @@ void processCardTask(void *parameter) {
     lastStatusMsg = "Check Connection";
     currentName = "NO INTERNET";
     lastResponseSuccess = false;
-
-    if (currentMode == MODE_VERIFY) {
-      handleBlockingVrfDisplay();
-    } else if (currentMode == MODE_INV) {
-      lcdLock();
-      lcd.clear();
-      lcd.setCursor(0, 0);
-      lcd.print("  >> DENIED <<  ");
-      lcdUnlock();
-      triggerResultLed(false);
-      beepDenied();
-      uiState = UI_RESULT;
-      resultStep = RES_DENIED_1;
-      resultTimer = millis();
-    } else {
-      handleBlockingResultDisplay();
-    }
+    showModeErrorOutcome();
     goto WAIT_AND_UNLOCK;
   }
 
@@ -1543,56 +1575,28 @@ void processCardTask(void *parameter) {
     lastStatusMsg = "No Script ID";
     currentName = "CONFIG ERROR";
     lastResponseSuccess = false;
-
-    if (currentMode == MODE_VERIFY) {
-      handleBlockingVrfDisplay();
-    } else if (currentMode == MODE_INV) {
-      lcdLock();
-      lcd.clear();
-      lcd.setCursor(0, 0);
-      lcd.print("  >> DENIED <<  ");
-      lcdUnlock();
-      triggerResultLed(false);
-      beepDenied();
-      uiState = UI_RESULT;
-      resultStep = RES_DENIED_1;
-      resultTimer = millis();
-    } else {
-      handleBlockingResultDisplay();
-    }
+    showModeErrorOutcome();
     goto WAIT_AND_UNLOCK;
   }
 
-  // ── P2b: Database sync status ──
+  // ── P2b: Database sync status (attempt inline auto-recovery if WiFi + Net are live) ──
+  if (currentSyncStatus != SYNC_OK && WiFi.status() == WL_CONNECTED && hasInternet) {
+    webLog("Process: Trying inline DB recovery check...");
+    checkDB();
+  }
   if (currentSyncStatus != SYNC_OK) {
     webLog("Process: P2 FAIL - DB not verified. Status=" +
            String(currentSyncStatus));
     lastUserName = "DATABASE ERROR";
-    lastDetailedStatus = "Device Not Verified";
-    lastStatusMsg = "Device Not Verified";
+    lastDetailedStatus = "DB Sync Offline";
+    lastStatusMsg = "DB Sync Offline";
     currentName = "DATABASE ERROR";
     lastResponseSuccess = false;
-
-    if (currentMode == MODE_VERIFY) {
-      handleBlockingVrfDisplay();
-    } else if (currentMode == MODE_INV) {
-      lcdLock();
-      lcd.clear();
-      lcd.setCursor(0, 0);
-      lcd.print("  >> DENIED <<  ");
-      lcdUnlock();
-      triggerResultLed(false);
-      beepDenied();
-      uiState = UI_RESULT;
-      resultStep = RES_DENIED_1;
-      resultTimer = millis();
-    } else {
-      handleBlockingResultDisplay();
-    }
+    showModeErrorOutcome();
     goto WAIT_AND_UNLOCK;
   }
 
-  // ── P3: Cloud API Call ──
+  // ── P3: Cloud API Call (Serialized 2-Phase Apps Script Fetch) ──
   {
     webLog("Process: Pre-checks OK. Calling cloud...");
     currentStep = STEP_VALIDATING;
@@ -1604,41 +1608,16 @@ void processCardTask(void *parameter) {
                    ? "inventory"
                    : (currentMode == MODE_IN ? "checkin" : "checkout"));
 
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
     String url = "https://script.google.com/macros/s/" + scriptId +
                  "/exec?action=" + action + "&uid=" + uid + "&mac=" + myMac +
                  "&user=" + deviceUser + "&pass=" + devicePass;
 
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-
     int code = -1;
-    // ⭐️ RETRY LOGIC: Google Apps Script TLS can fail transiently (HTTP -11)
-    for (int attempt = 0; attempt < 3; attempt++) {
-      if (http.begin(client, url)) {
-        http.setTimeout(15000); // Increased from 8s to 15s to handle Apps Script latencies
-        code = http.GET();
-        if (code == 200 || code == 302) {
-          break; // Success
-        }
-        http.end();
-        client.stop(); // release SSL resources immediately
-        webLog("Cloud: Attempt " + String(attempt + 1) + " failed (HTTP " +
-               String(code) + "). Retrying...");
-      }
-      if (attempt < 2) {
-        vTaskDelay(pdMS_TO_TICKS(1000)); // Wait before retry
-        client.stop();
-        client.setInsecure(); // Re-init TLS
-      }
-    }
+    bool isIdempotent = (action == "check");
+    String response = executeGasGet(url, code, isIdempotent);
 
-    if (code == 200 || code == 302) {
-      String response = http.getString();
-      http.end();
-      client.stop(); // release SSL resources immediately
-      webLog("Cloud: HTTP " + String(code) + " OK");
+    if (code == 200 && response.length() > 0) {
+      webLog("Cloud: HTTP 200 OK (" + String(response.length()) + "B)");
       parseGoogleResponse(response);
 
       if (currentMode == MODE_VERIFY) {
@@ -1685,35 +1664,13 @@ void processCardTask(void *parameter) {
         handleBlockingResultDisplay();
       }
     } else {
-      http.end();
-      client.stop(); // release SSL resources immediately
-      webLog("Cloud Error: HTTP " + String(code) + " after 3 attempts");
+      webLog("Cloud Error: HTTP " + String(code));
       lastUserName = "CLOUD ERROR";
-      lastDetailedStatus = "Code: " + String(code);
-      lastStatusMsg = "HTTP " + String(code);
+      lastDetailedStatus = (code == -11) ? "Timeout (-11): Check Sheet" : ("Code: " + String(code));
+      lastStatusMsg = (code == -11) ? "Timeout (-11)" : ("HTTP " + String(code));
       currentName = "CLOUD ERROR";
       lastResponseSuccess = false;
-
-      if (currentMode == MODE_VERIFY) {
-        // VRF mode: Use blocking VRF display
-        handleBlockingVrfDisplay();
-      } else if (currentMode == MODE_INV) {
-        lcdLock();
-        lcd.clear();
-        lcd.setCursor(0, 0);
-        lcd.print("  >> DENIED <<  ");
-        lcdUnlock();
-
-        triggerResultLed(false);
-        beepDenied(); // Blocking 3s beep
-
-        uiState = UI_RESULT;
-        resultStep = RES_DENIED_1;
-        resultTimer = millis();
-      } else {
-        // Attendance modes (IN / OUT)
-        handleBlockingResultDisplay();
-      }
+      showModeErrorOutcome();
     }
   }
 
@@ -1734,23 +1691,23 @@ WAIT_AND_UNLOCK:
       // Already blocked and returned to UI_HOME in handleBlockingVrfDisplay()
     } else {
       // ⭐️ Wait for the FULL result display sequence to complete before unlocking.
-      // Full sequence max: Name(2)+Reg(2)+College(3)+Batch(2)+Start(2)+Scan(2)+Status(2)+Reason(3) = 18s
-      // Safety cap at 30s to prevent infinite lock.
       int safetyCounter = 0;
-      while (uiState == UI_RESULT && safetyCounter < 3000) { // Max 30s safety
+      while (uiState == UI_RESULT && safetyCounter < 3500) { // Max 35s safety
         vTaskDelay(pdMS_TO_TICKS(10));
         safetyCounter++;
       }
     }
   }
 
-  // ⭐️ FULL UNLOCK SEQUENCE
+  // ⭐️ FULL UNLOCK SEQUENCE (flush UART RX cache before accepting next card!)
+  flushRfidSerial();
   currentStep = STEP_NONE;
   cardProcessing = false;
   lastSuccessfulScanTime = millis(); // Start cooldown timer
 
   // Small extra delay before unlocking scan to prevent immediate re-detect
-  vTaskDelay(pdMS_TO_TICKS(500));
+  vTaskDelay(pdMS_TO_TICKS(600));
+  flushRfidSerial();
   scanLocked = false;
 
   webLog("Process: Scan unlocked. Ready for next card.");
@@ -1896,16 +1853,55 @@ void handleBlockingResultDisplay() {
                          currentName != "NO INTERNET" && currentName != "CONFIG ERROR" &&
                          currentName != "CLOUD ERROR");
 
-  // 1. Clear LCD and display outcome
+  String lowerMsg = lastStatusMsg;
+  lowerMsg.toLowerCase();
+  String lowerDet = currentDetailStatus;
+  lowerDet.toLowerCase();
+  String lowerDet2 = lastDetailedStatus;
+  lowerDet2.toLowerCase();
+
+  bool isAlreadyOut = (!lastResponseSuccess) &&
+                      (lowerMsg.indexOf("already checked-out") != -1 ||
+                       lowerMsg.indexOf("already checked out") != -1 ||
+                       lowerMsg.indexOf("already done") != -1 ||
+                       lowerDet2.indexOf("already checked") != -1);
+
+  bool isCheckoutSuccess = lastResponseSuccess &&
+                           (currentMode == MODE_OUT ||
+                            lowerDet.indexOf("checked out") != -1 ||
+                            lowerMsg.indexOf("checked out") != -1);
+
+  if (isAlreadyOut) {
+    lastStatusMsg = "Try Next Time!";
+    lastDetailedStatus = "Already Checked Out - Try Next Time";
+  } else if (isCheckoutSuccess) {
+    lastDetailedStatus = "CHECKOUT SUCCESSFUL";
+  }
+
+  // 1. Clear LCD and display immediate outcome banner
   lcdLock();
   lcd.clear();
   lcd.setCursor(0, 0);
-  lcd.print(lastResponseSuccess ? "  >> SUCCESS << " : "  >> DENIED <<  ");
-  
-  // Display status message/reason on row 1
+  if (isCheckoutSuccess) {
+    lcd.print("CHECKOUT SUCCESS");
+  } else if (isAlreadyOut) {
+    lcd.print("ALREADY CHECKOUT");
+  } else if (!hasStudentInfo && !lastResponseSuccess) {
+    lcd.print("  >> ERROR <<   ");
+  } else {
+    lcd.print(lastResponseSuccess ? "  >> SUCCESS << " : "  >> DENIED <<  ");
+  }
+
+  // Display concise status/reason on row 1
   lcd.setCursor(0, 1);
-  String statusMsg = lastStatusMsg.length() > 0 ? lastStatusMsg : (lastResponseSuccess ? "Marked Present" : "Access Denied");
-  // Pad or truncate statusMsg to fit 16 chars
+  String statusMsg;
+  if (isCheckoutSuccess) {
+    statusMsg = "CHECKOUT SUCCESS";
+  } else if (isAlreadyOut) {
+    statusMsg = "Try Next Time!  ";
+  } else {
+    statusMsg = lastStatusMsg.length() > 0 ? lastStatusMsg : (lastResponseSuccess ? "Marked Present" : "Access Denied");
+  }
   if (statusMsg.length() > 16) {
     statusMsg = statusMsg.substring(0, 16);
   } else {
@@ -1918,43 +1914,41 @@ void handleBlockingResultDisplay() {
   triggerResultLed(lastResponseSuccess);
   if (lastResponseSuccess) {
     beepSuccess();
-    delay(1050); // Hold success screen for ~1.5s total (beep + delay)
+    delay(1200); // Hold success screen so student clearly sees status
   } else {
-    beepDenied(); // Blocks for 3.0s total, showing >> DENIED << and reason
+    beepDenied(); // Blocks for 3.0s total, showing >> DENIED / ALREADY CHECKOUT << and reason
+  }
+
+  // Dedicated full scrolling Checkout confirmation banner
+  if (isCheckoutSuccess) {
+    scrollRow2Blocking("  >> SUCCESS << ", "CHECKOUT SUCCESSFUL", 2500);
   }
 
   // 3. Display Student Details if available
   if (hasStudentInfo) {
-    // Show Name (scroll if > 16 chars, else static)
-    scrollRow2Blocking("Name:", currentName, 3000);
+    scrollRow2Blocking("Name:", currentName, 2600);
+    scrollRow2Blocking("Reg ID:", currentRegId, 1800);
+    scrollRow2Blocking("College:", currentCollege, 2600);
+    scrollRow2Blocking("Batch:", currentBatch, 1800);
 
-    // Show Reg ID (scroll if > 16 chars, else static)
-    scrollRow2Blocking("Reg ID:", currentRegId, 2000);
-
-    // Show College (scroll if > 16 chars, else static)
-    scrollRow2Blocking("College:", currentCollege, 3000);
-
-    // Show Batch (scroll if > 16 chars, else static)
-    scrollRow2Blocking("Batch:", currentBatch, 2000);
-
-    // If success, also show slot and punch time
     if (lastResponseSuccess) {
-      // Show Slot (scroll if > 16 chars, else static)
-      scrollRow2Blocking("Slot:", currentSlotTiming, 2000);
-
-      // Show Punch Time (scroll if > 16 chars, else static)
+      scrollRow2Blocking("Slot:", currentSlotTiming, 1800);
       String pTime = currentPunchTime.length() > 0 ? currentPunchTime : getRTC();
       scrollRow2Blocking("Time:", pTime, 2000);
+      if (isCheckoutSuccess) {
+        scrollRow2Blocking("Status:", "CHECKOUT SUCCESSFUL", 2200);
+      }
+    } else if (isAlreadyOut) {
+      scrollRow2Blocking("Already CheckOut", "Try Next Time!", 3000);
     } else {
-      // If it was denied, also show the reason in details using scroll row block (3s)
       String denReason = lastStatusMsg.length() > 0 ? lastStatusMsg : "Access Denied";
-      scrollRow2Blocking("Reason:", denReason, 3000);
+      scrollRow2Blocking("Reason:", denReason, 2800);
     }
   } else {
-    // If NO student info and it was denied, show Detailed status/reason screen for 2 more seconds
     if (!lastResponseSuccess) {
+      String errHeader = currentName.length() > 0 ? currentName : "Error:";
       String detDisp = lastDetailedStatus.length() > 0 ? lastDetailedStatus : "Access Denied";
-      scrollRow2Blocking("Reason:", detDisp, 2000);
+      scrollRow2Blocking(errHeader, detDisp, 3000);
     }
   }
 
@@ -1973,40 +1967,40 @@ void scrollRow2Blocking(String header, String text, unsigned long durationMs) {
   String headDisp = header.length() > 16 ? header.substring(0, 16) : header;
   while (headDisp.length() < 16) headDisp += " ";
   lcd.print(headDisp);
-  
+
   if (text.length() <= 16) {
-    // Pad text to 16 chars and print statically
     String padded = text;
     while (padded.length() < 16) padded += " ";
     lcd.setCursor(0, 1);
     lcd.print(padded);
     lcdUnlock();
-    // Static delay
     delay(durationMs);
   } else {
-    // Scrolling text
+    // Pause briefly at start so beginning is readable, then scroll smoothly
     String padded = text + "    ";
     int maxIndex = padded.length() - 16;
     if (maxIndex < 0) maxIndex = 0;
-    
+
+    unsigned long minScrollMs = (unsigned long)(maxIndex * 270) + 950;
+    unsigned long effectiveMs = (minScrollMs > durationMs && minScrollMs <= 5500) ? minScrollMs : durationMs;
+
+    lcd.setCursor(0, 1);
+    lcd.print(padded.substring(0, 16));
+    lcdUnlock();
+    delay(650);
+
     unsigned long startTime = millis();
-    int scrollIndex = 0;
-    
-    lcdUnlock(); // Release lock before looping to let other tasks run if needed
-    
-    while (millis() - startTime < durationMs) {
+    int scrollIndex = 1;
+    while (millis() - startTime < (effectiveMs > 650 ? effectiveMs - 650 : effectiveMs)) {
+      if (scrollIndex > maxIndex) scrollIndex = 0;
       String view = padded.substring(scrollIndex, scrollIndex + 16);
       lcdLock();
       lcd.setCursor(0, 1);
       lcd.print(view);
       lcdUnlock();
-      
+
       scrollIndex++;
-      if (scrollIndex > maxIndex) {
-        scrollIndex = 0;
-      }
-      
-      delay(350); // Scrolling delay between steps
+      delay(270);
     }
   }
 }
@@ -2098,22 +2092,15 @@ void saveInventoryToSheet(String uid) {
     lastStatusMsg = "Cannot save: no internet";
     return;
   }
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
   String url = "https://script.google.com/macros/s/" + scriptId +
                "/exec?action=inventory&uid=" + uid + "&mac=" + myMac;
-  // 🔧 FIXED: use the library constant directly
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  if (http.begin(client, url)) {
-    int code = http.GET();
-    if (code == 200 || code == 302) {
-      lastStatusMsg = "Inventory saved";
-      beep(2500, 100);
-    } else {
-      lastStatusMsg = "Save failed";
-    }
-    http.end();
+  int code = -1;
+  String body = executeGasGet(url, code, false);
+  if (code == 200 && body.length() > 0) {
+    lastStatusMsg = "Inventory saved";
+    beep(2500, 100);
+  } else {
+    lastStatusMsg = "Save failed";
   }
 }
 
@@ -2217,30 +2204,10 @@ FirmwareDetails fetchOnlineFirmwareDetails() {
     url = "https://script.google.com/macros/s/" + activeScriptId + "/exec?action=get_firmware_version";
   }
   
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  
   int code = -1;
-  for (int attempt = 0; attempt < 3; attempt++) {
-    if (http.begin(client, url)) {
-      http.setTimeout(10000);
-      code = http.GET();
-      if (code == 200 || code == 302) {
-        break;
-      }
-      http.end();
-      client.stop();
-    }
-    delay(1000);
-  }
-  
-  if (code == 200 || code == 302) {
-    String response = http.getString();
-    http.end();
-    client.stop();
-    
+  String response = executeGasGet(url, code, true);
+
+  if (code == 200 && response.length() > 0) {
     // Parse JSON
     JSON_DOC_TYPE doc;
     DeserializationError error = deserializeJson(doc, response);
@@ -2262,9 +2229,6 @@ FirmwareDetails fetchOnlineFirmwareDetails() {
         details.rawVersionsJson = "[{\"version\":\"" + details.latestVersion + "\",\"downloadUrl\":\"" + details.downloadUrl + "\"}]";
       }
     }
-  } else {
-    http.end();
-    client.stop();
   }
   return details;
 }
@@ -2514,26 +2478,21 @@ void connectWiFi() {
 
 bool checkInternet() {
   if (WiFi.status() != WL_CONNECTED) return false;
+  static const char *const kNetProbes[] = {
+    "http://clients3.google.com/generate_204",
+    "http://cp.cloudflare.com/generate_204",
+    "http://connectivitycheck.gstatic.com/generate_204"
+  };
   HTTPClient http;
-  http.setTimeout(5000);
-  
-  // Endpoint 1: Google generate_204
-  http.begin("http://clients3.google.com/generate_204");
-  int code = http.GET();
-  http.end();
-  if (code == 200 || code == 204) return true;
-
-  // Endpoint 2: Cloudflare generate_204
-  http.begin("http://cp.cloudflare.com/generate_204");
-  code = http.GET();
-  http.end();
-  if (code == 200 || code == 204) return true;
-
-  // Endpoint 3: Google gstatic fallback
-  http.begin("http://connectivitycheck.gstatic.com/generate_204");
-  code = http.GET();
-  http.end();
-  return (code == 200 || code == 204);
+  http.setTimeout(3500);
+  for (int i = 0; i < 3; i++) {
+    if (http.begin(kNetProbes[i])) {
+      int code = http.GET();
+      http.end();
+      if (code == 200 || code == 204) return true;
+    }
+  }
+  return false;
 }
 
 void checkDB() {
@@ -2546,10 +2505,6 @@ void checkDB() {
     webLog("Hardware: MAC re-captured: " + myMac);
   }
 
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-
   String rssi = String(WiFi.RSSI());
   String ip = WiFi.localIP().toString();
 
@@ -2559,189 +2514,129 @@ void checkDB() {
                "&user=" + (deviceUser == "" ? "admin" : deviceUser) +
                "&pass=" + (devicePass == "" ? "password123" : devicePass);
 
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  if (http.begin(client, url)) {
-    http.setTimeout(8000); // ⭐️ OPTIMIZED: 8s timeout for background sync
-    int code = http.GET();
-    // webLog("DB: Response Code: " + String(code));
-    if (code == 200 || code == 302) {
-      String res = http.getString();
-      String escapedRes = res;
-      escapedRes.replace("\r", " ");
-      escapedRes.replace("\n", " ");
-      webLog("DB: RAW RES: [" + escapedRes + "]");
-      JSON_DOC_TYPE doc;
-      DeserializationError error = deserializeJson(doc, res);
+  int code = -1;
+  String res = executeGasGet(url, code, true);
 
-      if (!error) {
-        if (doc.containsKey("command")) {
-          String cmd = doc["command"] | "";
-          if (cmd.startsWith("HANDSHAKE:")) {
-            webLog("Handshake: Request Received: " + cmd);
-            int firstColon = cmd.indexOf(':');
-            int secondColon = cmd.indexOf(':', firstColon + 1);
-            if (secondColon != -1) {
-              String hUser = cmd.substring(firstColon + 1, secondColon);
-              String hPass = cmd.substring(secondColon + 1);
-              bool hMatch = (hUser == deviceUser && hPass == devicePass);
+  if (code == 200 && res.length() > 0) {
+    String escapedRes = res;
+    escapedRes.replace("\r", " ");
+    escapedRes.replace("\n", " ");
+    webLog("DB: RAW RES: [" + escapedRes + "]");
+    JSON_DOC_TYPE doc;
+    DeserializationError error = deserializeJson(doc, res);
 
-              String reportUrl =
-                  "https://script.google.com/macros/s/" + scriptId +
-                  "/exec?action=handshake_result&mac=" + myMac +
-                  "&success=" + String(hMatch ? "true" : "false") +
-                  "&ip=" + WiFi.localIP().toString();
+    if (!error) {
+      if (doc.containsKey("command")) {
+        String cmd = doc["command"] | "";
+        if (cmd.startsWith("HANDSHAKE:")) {
+          webLog("Handshake: Request Received: " + cmd);
+          int firstColon = cmd.indexOf(':');
+          int secondColon = cmd.indexOf(':', firstColon + 1);
+          if (secondColon != -1) {
+            String hUser = cmd.substring(firstColon + 1, secondColon);
+            String hPass = cmd.substring(secondColon + 1);
+            bool hMatch = (hUser == deviceUser && hPass == devicePass);
 
-              WiFiClientSecure rClient;
-              rClient.setInsecure();
-              HTTPClient rHttp;
-              rHttp.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-              if (rHttp.begin(rClient, reportUrl)) {
-                rHttp.GET();
-                rHttp.end();
-                webLog("Handshake: Result sent to cloud -> " +
-                       String(hMatch ? "SUCCESS" : "FAILED"));
-                // Visual/Audio Feedback
-                if (hMatch) {
-                  digitalWrite(LED_GREEN, HIGH);
-                  beep(1000, 100);
-                  delay(50);
-                  beep(1500, 150);
-                  digitalWrite(LED_GREEN, LOW);
-                } else {
-                  digitalWrite(LED_PIN, HIGH);
-                  beep(400, 500);
-                  digitalWrite(LED_PIN, LOW);
-                }
-              }
-              // ⭐️ HANDSHAKE COMPLETED: Return to home screen immediately
-              isDisplayingCommand = false;
-              lcdLock();
-              lcd.clear();
-              lcdUnlock();
+            String reportUrl =
+                "https://script.google.com/macros/s/" + scriptId +
+                "/exec?action=handshake_result&mac=" + myMac +
+                "&success=" + String(hMatch ? "true" : "false") +
+                "&ip=" + WiFi.localIP().toString();
+
+            int rCode = -1;
+            executeGasGet(reportUrl, rCode, true);
+            webLog("Handshake: Result sent to cloud -> " +
+                   String(hMatch ? "SUCCESS" : "FAILED"));
+            if (hMatch) {
+              digitalWrite(LED_GREEN, HIGH);
+              beep(1000, 100);
+              delay(50);
+              beep(1500, 150);
+              digitalWrite(LED_GREEN, LOW);
+            } else {
+              digitalWrite(LED_PIN, HIGH);
+              beep(400, 500);
+              digitalWrite(LED_PIN, LOW);
             }
+            isDisplayingCommand = false;
+            lcdLock();
+            lcd.clear();
+            lcdUnlock();
           }
         }
-        // -----------------------
-        String status = doc["status"] | "";
-        String msg = doc["message"] | "";
-
-        deviceVerified = (status == "REGISTERED" || status == "ok" ||
-                          status == "success" || status == "SUCCESS");
-
-        if (deviceVerified) {
-          currentSyncStatus = SYNC_OK;
-          initialSyncDone = true;
-        } else {
-          currentSyncStatus = SYNC_DATABASE_SYNC_ERROR;
-          if (status == "NOT_REGISTERED" || status == "PENDING") {
-            lastDetailedStatus = "Awaiting Approval";
-          } else {
-            lastDetailedStatus = "DATABASE ERROR";
-          }
-          // ⭐️ ERROR BEEP: Unauthorized or Database issue detected
-          beep(300, 1000);
-        }
-
-        syncFailureCount = 0;
-
-        // Process Commands...
-        if (doc.containsKey("command")) {
-          String cmd = doc["command"] | "";
-          if (cmd != "") {
-            commandReceivedTime = millis();
-            isDisplayingCommand = true;
-            if (cmd == "SET_MODE_IN") {
-              currentMode = MODE_IN;
-              lcdLock();
-              lcd.clear();
-              lcd.setCursor(0, 0);
-              lcd.print("Remote Command:");
-              lcd.setCursor(0, 1);
-              lcd.print("Switching -> IN ");
-              lcdUnlock();
-              beep(1000, 100);
-            } else if (cmd == "SET_MODE_OUT") {
-              currentMode = MODE_OUT;
-              lcdLock();
-              lcd.clear();
-              lcd.setCursor(0, 0);
-              lcd.print("Remote Command:");
-              lcd.setCursor(0, 1);
-              lcd.print("Switching -> OUT");
-              lcdUnlock();
-              beep(1000, 100);
-            } else if (cmd == "SET_MODE_INV") {
-              currentMode = MODE_INV;
-              lcdLock();
-              lcd.clear();
-              lcd.setCursor(0, 0);
-              lcd.print("Remote Command:");
-              lcd.setCursor(0, 1);
-              lcd.print("Switching -> INV");
-              lcdUnlock();
-              beep(1000, 100);
-            } else if (cmd == "RFID_CAPTURE_START") {
-              currentMode = MODE_INV;
-              capturedUid = "--------";
-              lcdLock();
-              lcd.clear();
-              lcd.setCursor(0, 0);
-              lcd.print("Remote Capture:");
-              lcd.setCursor(0, 1);
-              lcd.print("Place Card Now  ");
-              lcdUnlock();
-              beep(1200, 200);
-            } else if (cmd == "PING") {
-              lcdLock();
-              lcd.clear();
-              lcd.setCursor(0, 0);
-              lcd.print("Hardware Ping:");
-              lcd.setCursor(0, 1);
-              lcd.print("Echo: 200 OK    ");
-              lcdUnlock();
-              beep(1500, 100);
-              delay(100);
-              beep(1500, 100);
-              // ⭐️ STARTUP FANFARE
-              delay(500);
-              beep(800, 100);
-              delay(100);
-              beep(1000, 100);
-              delay(100);
-              beep(1200, 300);
-            }
-          }
-        }
-      } else {
-        webLog("DB: JSON Error: " + String(error.c_str()));
-        webLog("DB: Code: " + String(code));
-        if (res.length() > 0) {
-          webLog("DB: Start of Payload: " + res.substring(0, 100));
-        } else {
-          webLog("DB: Payload was EMPTY");
-        }
-        currentSyncStatus = SYNC_DATABASE_CONFIG_ERROR;
-        lastStatusMsg = "DB: Invalid Resp";
       }
 
-      webLog(deviceVerified ? "DB: Verified OK" : "DB: Verification Failed");
+      String status = doc["status"] | "";
+      deviceVerified = (status == "REGISTERED" || status == "ok" ||
+                        status == "success" || status == "SUCCESS");
+
+      if (deviceVerified) {
+        currentSyncStatus = SYNC_OK;
+        initialSyncDone = true;
+        syncFailureCount = 0;
+        // Clear any stale DB/Timeout error left over from an earlier transient blip
+        if (lastStatusMsg.startsWith("DB:") || lastStatusMsg == "DB Sync Offline" ||
+            lastStatusMsg == "Device Not Verified" || lastUserName == "DATABASE ERROR") {
+          lastStatusMsg = "Scan Ready...";
+          lastDetailedStatus = "";
+          if (lastUserName == "DATABASE ERROR") lastUserName = "---";
+        }
+      } else {
+        // Explicit server rejection (NOT_REGISTERED / BLOCKED / Auth Invalid) -> surface immediately
+        syncFailureCount = 0;
+        currentSyncStatus = SYNC_DATABASE_SYNC_ERROR;
+        if (status == "NOT_REGISTERED" || status == "PENDING") {
+          lastDetailedStatus = "Awaiting Approval";
+          lastStatusMsg = "Awaiting Approval";
+        } else {
+          lastDetailedStatus = "DATABASE ERROR";
+          lastStatusMsg = "DB Auth Denied";
+        }
+        beep(300, 800);
+      }
+
+      // Process Commands...
+      if (doc.containsKey("command")) {
+        String cmd = doc["command"] | "";
+        if (cmd != "") {
+          commandReceivedTime = millis();
+          isDisplayingCommand = true;
+          const char *r0 = "Remote Command:";
+          const char *r1 = nullptr;
+          if (cmd == "SET_MODE_IN") { currentMode = MODE_IN; r1 = "Switching -> IN "; }
+          else if (cmd == "SET_MODE_OUT") { currentMode = MODE_OUT; r1 = "Switching -> OUT"; }
+          else if (cmd == "SET_MODE_INV") { currentMode = MODE_INV; r1 = "Switching -> INV"; }
+          else if (cmd == "RFID_CAPTURE_START") { currentMode = MODE_INV; capturedUid = "--------"; r0 = "Remote Capture:"; r1 = "Place Card Now  "; }
+          else if (cmd == "PING") { r0 = "Hardware Ping:"; r1 = "Echo: 200 OK    "; }
+          if (r1) {
+            lcdLock(); lcd.clear(); lcd.setCursor(0, 0); lcd.print(r0);
+            lcd.setCursor(0, 1); lcd.print(r1); lcdUnlock();
+            beep(cmd == "PING" ? 1500 : 1000, 150);
+          }
+        }
+      }
     } else {
-      String err = "DB Error: HTTP " + String(code);
-      webLog(err);
+      webLog("DB: JSON Error: " + String(error.c_str()) + " len=" + String(res.length()));
+      syncFailureCount++;
+      if (!initialSyncDone || syncFailureCount >= MAX_SYNC_FAILURES) {
+        currentSyncStatus = SYNC_DATABASE_CONFIG_ERROR;
+        deviceVerified = false;
+        lastStatusMsg = "DB: Invalid Resp";
+      }
+    }
+
+    webLog(deviceVerified ? "DB: Verified OK" : "DB: Verification Pending/Failed");
+  } else {
+    syncFailureCount++;
+    webLog("DB Error: HTTP " + String(code) + " (Failure #" + String(syncFailureCount) + ")");
+    // Only flip out of SYNC_OK after MAX_SYNC_FAILURES consecutive failures (or during initial boot)
+    if (!initialSyncDone || syncFailureCount >= MAX_SYNC_FAILURES) {
       if (code == 404)
         currentSyncStatus = SYNC_DATABASE_CONFIG_ERROR;
       else
         currentSyncStatus = SYNC_DATABASE_SYNC_ERROR;
-
       deviceVerified = false;
-      syncFailureCount++;
-      webLog("DB: Sync Failure #" + String(syncFailureCount) +
-             " - HTTP Code: " + String(code));
     }
-    http.end();
-  } else {
-    currentSyncStatus = SYNC_DATABASE_SYNC_ERROR;
-    webLog("DB: Could not start HTTP connection");
   }
 }
 
@@ -3043,30 +2938,10 @@ void setupWebServer() {
       return;
     }
 
-    WiFiClientSecure client;
-    client.setInsecure();
-    HTTPClient http;
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    
-    bool testSuccess = false;
     int code = -1;
-    String errorMessage = "";
-    String bodyContent = "";
-
-    if (http.begin(client, url)) {
-      http.setTimeout(8000);
-      code = http.GET();
-      if (code == 200 || code == 302) {
-        testSuccess = true;
-        bodyContent = http.getString();
-      } else {
-        errorMessage = "HTTP Error Code: " + String(code);
-      }
-      http.end();
-      client.stop();
-    } else {
-      errorMessage = "Failed to begin HTTP request";
-    }
+    String bodyContent = executeGasGet(url, code, true);
+    bool testSuccess = (code == 200 && bodyContent.length() > 0);
+    String errorMessage = testSuccess ? "" : ("HTTP Error Code: " + String(code));
 
     String json = "{\"success\":" + String(testSuccess ? "true" : "false") + 
                   ",\"code\":" + String(code) + 
@@ -3426,26 +3301,15 @@ void handleLogs() {
     server.send(403, "application/json", "{\"error\":\"Unauthorized\"}");
     return;
   }
-  if (scriptId == "") {
+  if (scriptId == "" || cardProcessing || scanLocked) {
     server.send(200, "application/json", "[]");
     return;
   }
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
   String url = "https://script.google.com/macros/s/" + scriptId +
                "/exec?action=get_logs&mac=" + myMac + "&user=" + deviceUser + "&pass=" + devicePass;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  if (http.begin(client, url)) {
-    http.setTimeout(15000);
-    int code = http.GET();
-    if (code == 200 || code == 302)
-      server.send(200, "application/json", http.getString());
-    else
-      server.send(200, "application/json", "[]");
-    http.end();
-  } else
-    server.send(200, "application/json", "[]");
+  int code = -1;
+  String res = executeGasGet(url, code, true);
+  server.send(200, "application/json", (code == 200 && res.length() > 0) ? res : "[]");
 }
 
 void handleInventory() {
@@ -3453,29 +3317,15 @@ void handleInventory() {
     server.send(403, "application/json", "{\"error\":\"Unauthorized\"}");
     return;
   }
-  if (scriptId == "") {
+  if (scriptId == "" || cardProcessing || scanLocked) {
     server.send(200, "application/json", "[]");
     return;
   }
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  String url =
-      "https://script.google.com/macros/s/" + scriptId +
-      "/exec?action=get_inventory&mac=" + myMac + "&user=" + deviceUser +
-      "&pass=" +
-      devicePass; // ⭐ FIX: Include auth params for reliable GSheet access
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  if (http.begin(client, url)) {
-    http.setTimeout(15000); // ⭐ FIX: Add timeout to prevent hanging
-    int code = http.GET();
-    if (code == 200 || code == 302)
-      server.send(200, "application/json", http.getString());
-    else
-      server.send(200, "application/json", "[]");
-    http.end();
-  } else
-    server.send(200, "application/json", "[]");
+  String url = "https://script.google.com/macros/s/" + scriptId +
+               "/exec?action=get_inventory&mac=" + myMac + "&user=" + deviceUser + "&pass=" + devicePass;
+  int code = -1;
+  String res = executeGasGet(url, code, true);
+  server.send(200, "application/json", (code == 200 && res.length() > 0) ? res : "[]");
 }
 
 void handleValidate() {
@@ -3494,29 +3344,16 @@ void handleValidate() {
     return;
   }
 
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
   String url = "https://script.google.com/macros/s/" + scriptId +
                "/exec?action=" + action + "&uid=" + uid + "&mac=" + myMac +
-               "&user=" + deviceUser +
-               "&pass=" + devicePass; // ⭐ FIX: Include auth for verify lookup
-  // 🔧 FIXED: use the library constant directly
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  if (http.begin(client, url)) {
-    http.setTimeout(10000);
-    int code = http.GET();
-    if (code == 200 || code == 302) {
-      server.send(200, "application/json", http.getString());
-    } else {
-      server.send(500, "application/json",
-                  "{\"status\":\"error\",\"message\":\"HTTP " + String(code) +
-                      "\"}");
-    }
-    http.end();
+               "&user=" + deviceUser + "&pass=" + devicePass;
+  int code = -1;
+  String res = executeGasGet(url, code, action == "check");
+  if (code == 200 && res.length() > 0) {
+    server.send(200, "application/json", res);
   } else {
     server.send(500, "application/json",
-                "{\"status\":\"error\",\"message\":\"Connection Failed\"}");
+                "{\"status\":\"error\",\"message\":\"HTTP " + String(code) + "\"}");
   }
 }
 
