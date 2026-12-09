@@ -1,10 +1,16 @@
 {
-  "version": "v7.2.0-ELITE",
+  "version": "v7.3.0-ELITE",
   "downloadUrl": "https://raw.githubusercontent.com/gsvrnd2025-alt/vvarma-rfid/master/esp32_v3.bin",
   "versions": [
     {
-      "version": "v7.2.0-ELITE",
+      "version": "v7.3.0-ELITE",
       "downloadUrl": "https://raw.githubusercontent.com/gsvrnd2025-alt/vvarma-rfid/master/esp32_v3.bin",
+      "releaseDate": "2026-12-09",
+      "notes": "Embedded V-VARMA shield SVG logo in ESP32 Local Dashboard header, login card, and AP pages; show REQUEST SENT (instead of CHECKOUT SUCCESSFUL) for early checkout/pending requests until Admin approval allows checkout"
+    },
+    {
+      "version": "v7.2.0-ELITE",
+      "downloadUrl": "https://raw.githubusercontent.com/gsvrnd2025-alt/vvarma-rfid/1e8d29c/esp32_v3.bin",
       "releaseDate": "2026-12-01",
       "notes": "Strict RDM6300 STX+ETX+XOR checksum anti-noise filter, 2-phase Google Apps Script HTTPS (fixes -11/DB Error false failures), sequential scan stability, CHECKOUT SUCCESSFUL & Already Checked Out (Try Next Time) LCD flows, smooth boot/result scrolling"
     },
